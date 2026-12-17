@@ -241,7 +241,7 @@ private fun KatyaApp(
                         Text(" Voz")
                     }
                     Button(
-                        onClick = sendMessage,
+                        onClick = { sendMessage() },
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = Violet)
                     ) {

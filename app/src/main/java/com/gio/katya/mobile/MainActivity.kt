@@ -2,6 +2,7 @@ package com.gio.katya.mobile
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
@@ -50,7 +51,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+import kotlin.concurrent.thread
+
+private const val KATIA_BRAIN_URL = "https://katia-braine.gio09062009.workers.dev/"
 
 private val Ink = Color(0xFF10131C)
 private val Panel = Color(0xFF1A2030)
@@ -64,24 +72,34 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        tts = TextToSpeech(this) { status ->
-            ttsReady = status == TextToSpeech.SUCCESS
+        tts = TextToSpeech(this) { result ->
+            ttsReady = result == TextToSpeech.SUCCESS
             if (ttsReady) tts?.language = Locale("es", "PY")
         }
 
         setContent {
             KatyaApp(
                 onSpeak = { text ->
-                    if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "katya_reply")
+                    if (ttsReady) {
+                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "katya_reply")
+                    }
+                },
+                onChat = { history, callback ->
+                    thread(name = "katya-brain-request") {
+                        val result = requestKatiaBrain(history)
+                        runOnUiThread { callback(result) }
+                    }
                 },
                 onWebSearch = { query ->
-                    val intent = Intent(Intent.ACTION_WEB_SEARCH).putExtra("query", query)
+                    val encoded = Uri.encode(query)
+                    val intent = Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://www.google.com/search?q=$encoded")
+                    )
                     try {
                         startActivity(intent)
                     } catch (_: ActivityNotFoundException) {
-                        startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(
-                            "https://www.google.com/search?q=" + android.net.Uri.encode(query)
-                        )))
+                        // El navegador predeterminado puede no estar disponible.
                     }
                 }
             )
@@ -96,21 +114,90 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun requestKatiaBrain(history: List<ChatMessage>): ChatResult {
+    var connection: HttpURLConnection? = null
+    return try {
+        val messages = JSONArray()
+        history.takeLast(24).forEach { item ->
+            val role = if (item.sender == "Tú") "user" else "assistant"
+            messages.put(
+                JSONObject()
+                    .put("role", role)
+                    .put("content", item.text.take(12_000))
+            )
+        }
+
+        val payload = JSONObject()
+            .put("provider", "auto")
+            .put("task", "chat")
+            .put("messages", messages)
+
+        connection = (URL(KATIA_BRAIN_URL).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 65_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Accept", "application/json")
+        }
+
+        connection.outputStream.use { output ->
+            output.write(payload.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        val statusCode = connection.responseCode
+        val responseStream = if (statusCode in 200..299) {
+            connection.inputStream
+        } else {
+            connection.errorStream
+        }
+        val responseText = responseStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        val responseJson = JSONObject(responseText.ifBlank { "{}" })
+
+        if (statusCode !in 200..299) {
+            val detail = responseJson.optString("error").ifBlank {
+                "El servidor respondió con código $statusCode."
+            }
+            ChatResult(error = detail)
+        } else {
+            val reply = responseJson.optString("reply").trim()
+            if (reply.isBlank()) {
+                ChatResult(error = "El cerebro de Katya devolvió una respuesta vacía.")
+            } else {
+                ChatResult(
+                    reply = reply,
+                    provider = responseJson.optString("provider").ifBlank { "IA" }
+                )
+            }
+        }
+    } catch (error: Exception) {
+        ChatResult(error = when (error) {
+            is java.net.SocketTimeoutException -> "La respuesta tardó demasiado. Intentá de nuevo."
+            is java.net.UnknownHostException -> "No se pudo encontrar el servidor. Revisá tu conexión a internet."
+            else -> "No se pudo conectar con Katia Brain. Revisá internet e intentá de nuevo."
+        })
+    } finally {
+        connection?.disconnect()
+    }
+}
+
 @Composable
 private fun KatyaApp(
     onSpeak: (String) -> Unit,
+    onChat: (List<ChatMessage>, (ChatResult) -> Unit) -> Unit,
     onWebSearch: (String) -> Unit
 ) {
     val messages = remember {
         mutableStateListOf(
             ChatMessage(
                 "Katya",
-                "¡Hola! Soy Katya. Esta es mi primera versión móvil. Ya puedo preparar búsquedas web y hablar con la voz disponible en tu Android. Mi conexión con el cerebro de IA todavía está pendiente."
+                "¡Hola! Soy Katya. Ya estoy preparada para conectarme a mi cerebro de IA. Podés escribirme o dictarme un mensaje."
             )
         )
     }
     var input by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("Versión inicial · funciones básicas") }
+    var status by remember { mutableStateOf("Asistente móvil · conectando al servicio") }
+    var isLoading by remember { mutableStateOf(false) }
 
     val speechLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -123,23 +210,23 @@ private fun KatyaApp(
 
     fun sendMessage() {
         val text = input.trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty() || isLoading) return
+
         messages.add(ChatMessage("Tú", text))
         input = ""
+        isLoading = true
+        status = "Conectando con Katia Brain…"
 
-        val lower = text.lowercase()
-        when {
-            lower.startsWith("busca ") || lower.startsWith("buscar ") -> {
-                val query = text.substringAfter(" ").trim()
-                if (query.isNotBlank()) {
-                    messages.add(ChatMessage("Katya", "Voy a abrir una búsqueda web para: $query"))
-                    onWebSearch(query)
-                }
-            }
-            else -> {
-                val reply = "Recibí tu mensaje. Mi cerebro de IA en la nube todavía no está conectado; por ahora puedo abrir búsquedas web si empezás el mensaje con «busca»."
-                messages.add(ChatMessage("Katya", reply))
-                onSpeak(reply)
+        onChat(messages.toList()) { result ->
+            isLoading = false
+            if (!result.reply.isNullOrBlank()) {
+                messages.add(ChatMessage("Katya", result.reply))
+                status = "Conectada · ${result.provider ?: "IA"}"
+                onSpeak(result.reply)
+            } else {
+                val errorText = result.error ?: "Ocurrió un error desconocido."
+                messages.add(ChatMessage("Katya", "No pude responder esta vez. $errorText"))
+                status = "Sin conexión · servicio no disponible"
             }
         }
     }
@@ -181,7 +268,7 @@ private fun KatyaApp(
                         Text("Tu asistente móvil", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(5.dp))
                         Text(
-                            "Base Android instalada en el proyecto. Las funciones se habilitarán por etapas y con permisos claros.",
+                            "Conectada al servicio de IA de Katya. La automatización del teléfono se habilitará más adelante, con permisos y confirmaciones.",
                             color = Muted,
                             fontSize = 13.sp
                         )
@@ -189,7 +276,7 @@ private fun KatyaApp(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FeaturePill("Texto")
                             FeaturePill("Voz")
-                            FeaturePill("Búsqueda web")
+                            FeaturePill("IA en la nube")
                         }
                     }
                 }
@@ -204,6 +291,11 @@ private fun KatyaApp(
                 ) {
                     items(messages) { message ->
                         MessageBubble(message)
+                    }
+                    if (isLoading) {
+                        item {
+                            Text("Katya está pensando…", color = Muted, fontSize = 12.sp)
+                        }
                     }
                 }
 
@@ -231,11 +323,12 @@ private fun KatyaApp(
                             try {
                                 speechLauncher.launch(intent)
                             } catch (_: ActivityNotFoundException) {
-                                status = "Reconocimiento de voz no disponible en este dispositivo"
+                                status = "Reconocimiento de voz no disponible"
                             }
                         },
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Panel)
+                        colors = ButtonDefaults.buttonColors(containerColor = Panel),
+                        enabled = !isLoading
                     ) {
                         Icon(Icons.Default.GraphicEq, contentDescription = null)
                         Text(" Voz")
@@ -243,20 +336,22 @@ private fun KatyaApp(
                     Button(
                         onClick = { sendMessage() },
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Violet)
+                        colors = ButtonDefaults.buttonColors(containerColor = Violet),
+                        enabled = !isLoading && input.isNotBlank()
                     ) {
                         Icon(Icons.Default.Send, contentDescription = null)
-                        Text(" Enviar")
+                        Text(if (isLoading) " Enviando…" else " Enviar")
                     }
                     Button(
                         onClick = { onWebSearch(input.ifBlank { "Google" }) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Panel)
+                        colors = ButtonDefaults.buttonColors(containerColor = Panel),
+                        enabled = !isLoading
                     ) {
-                        Icon(Icons.Default.Language, contentDescription = "Buscar en internet")
+                        Icon(Icons.Default.Language, contentDescription = "Buscar en Google")
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-                Text("Tip: escribí «busca clima en Asunción» para abrir Google.", color = Muted, fontSize = 11.sp)
+                Text("La búsqueda web de Katya se activa cuando la consulta necesita información actual.", color = Muted, fontSize = 11.sp)
             }
         }
     }
@@ -292,3 +387,8 @@ private fun MessageBubble(message: ChatMessage) {
 }
 
 private data class ChatMessage(val sender: String, val text: String)
+private data class ChatResult(
+    val reply: String? = null,
+    val provider: String? = null,
+    val error: String? = null
+)

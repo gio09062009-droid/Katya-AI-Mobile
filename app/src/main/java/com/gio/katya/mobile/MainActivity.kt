@@ -69,6 +69,39 @@ class MainActivity : ComponentActivity() {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
+    private fun loadSavedHistory(): List<ChatMessage> {
+        val raw = getSharedPreferences("katya_mobile", MODE_PRIVATE)
+            .getString("chat_history", null) ?: return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { index ->
+                val item = array.optJSONObject(index) ?: return@mapNotNull null
+                val sender = item.optString("sender")
+                val text = item.optString("text")
+                if ((sender == "Katya" || sender == "Tú") && text.isNotBlank()) {
+                    ChatMessage(sender, text.take(12_000))
+                } else null
+            }.takeLast(60)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveHistory(history: List<ChatMessage>) {
+        val array = JSONArray()
+        history.takeLast(60).forEach { message ->
+            array.put(
+                JSONObject()
+                    .put("sender", message.sender)
+                    .put("text", message.text.take(12_000))
+            )
+        }
+        getSharedPreferences("katya_mobile", MODE_PRIVATE)
+            .edit()
+            .putString("chat_history", array.toString())
+            .apply()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -79,6 +112,8 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             KatyaApp(
+                initialMessages = loadSavedHistory(),
+                onHistoryChanged = { history -> saveHistory(history) },
                 onSpeak = { text ->
                     if (ttsReady) {
                         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "katya_reply")
@@ -183,17 +218,24 @@ private fun requestKatiaBrain(history: List<ChatMessage>): ChatResult {
 
 @Composable
 private fun KatyaApp(
+    initialMessages: List<ChatMessage>,
+    onHistoryChanged: (List<ChatMessage>) -> Unit,
     onSpeak: (String) -> Unit,
     onChat: (List<ChatMessage>, (ChatResult) -> Unit) -> Unit,
     onWebSearch: (String) -> Unit
 ) {
     val messages = remember {
-        mutableStateListOf(
-            ChatMessage(
-                "Katya",
-                "¡Hola! Soy Katya. Ya estoy preparada para conectarme a mi cerebro de IA. Podés escribirme o dictarme un mensaje."
-            )
-        )
+        mutableStateListOf<ChatMessage>().apply {
+            addAll(initialMessages.takeLast(60))
+            if (isEmpty()) {
+                add(
+                    ChatMessage(
+                        "Katya",
+                        "¡Hola! Soy Katya. Ya estoy preparada para conectarme a mi cerebro de IA. Podés escribirme o dictarme un mensaje."
+                    )
+                )
+            }
+        }
     }
     var input by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("Asistente móvil · conectando al servicio") }
@@ -213,6 +255,10 @@ private fun KatyaApp(
         if (text.isEmpty() || isLoading) return
 
         messages.add(ChatMessage("Tú", text))
+        if (messages.size > 60) {
+            repeat(messages.size - 60) { messages.removeAt(0) }
+        }
+        onHistoryChanged(messages.toList())
         input = ""
         isLoading = true
         status = "Conectando con Katia Brain…"
@@ -221,11 +267,13 @@ private fun KatyaApp(
             isLoading = false
             if (!result.reply.isNullOrBlank()) {
                 messages.add(ChatMessage("Katya", result.reply))
+                onHistoryChanged(messages.toList())
                 status = "Conectada · ${result.provider ?: "IA"}"
                 onSpeak(result.reply)
             } else {
                 val errorText = result.error ?: "Ocurrió un error desconocido."
                 messages.add(ChatMessage("Katya", "No pude responder esta vez. $errorText"))
+                onHistoryChanged(messages.toList())
                 status = "Sin conexión · servicio no disponible"
             }
         }
@@ -268,7 +316,7 @@ private fun KatyaApp(
                         Text("Tu asistente móvil", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(5.dp))
                         Text(
-                            "Conectada al servicio de IA de Katya. La automatización del teléfono se habilitará más adelante, con permisos y confirmaciones.",
+                            "Conectada al servicio de IA de Katya. El historial se guarda en este teléfono; la automatización se añadirá con permisos y confirmaciones.",
                             color = Muted,
                             fontSize = 13.sp
                         )

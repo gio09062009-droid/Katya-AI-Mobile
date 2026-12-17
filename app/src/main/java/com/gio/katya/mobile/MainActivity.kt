@@ -2,7 +2,6 @@ package com.gio.katya.mobile
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
@@ -119,22 +118,10 @@ class MainActivity : ComponentActivity() {
                         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "katya_reply")
                     }
                 },
-                onChat = { history, callback ->
+                onChat = { history, forceWebSearch, callback ->
                     thread(name = "katya-brain-request") {
-                        val result = requestKatiaBrain(history)
+                        val result = requestKatiaBrain(history, forceWebSearch)
                         runOnUiThread { callback(result) }
-                    }
-                },
-                onWebSearch = { query ->
-                    val encoded = Uri.encode(query)
-                    val intent = Intent(
-                        Intent.ACTION_VIEW,
-                        Uri.parse("https://www.google.com/search?q=$encoded")
-                    )
-                    try {
-                        startActivity(intent)
-                    } catch (_: ActivityNotFoundException) {
-                        // El navegador predeterminado puede no estar disponible.
                     }
                 }
             )
@@ -149,7 +136,10 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun requestKatiaBrain(history: List<ChatMessage>): ChatResult {
+private fun requestKatiaBrain(
+    history: List<ChatMessage>,
+    forceWebSearch: Boolean = false
+): ChatResult {
     var connection: HttpURLConnection? = null
     return try {
         val messages = JSONArray()
@@ -166,6 +156,10 @@ private fun requestKatiaBrain(history: List<ChatMessage>): ChatResult {
             .put("provider", "auto")
             .put("task", "chat")
             .put("messages", messages)
+
+        // El Worker detecta automáticamente consultas de actualidad.
+        // Este indicador permite forzar investigación sin abrir Google.
+        if (forceWebSearch) payload.put("web_search", true)
 
         connection = (URL(KATIA_BRAIN_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -221,8 +215,7 @@ private fun KatyaApp(
     initialMessages: List<ChatMessage>,
     onHistoryChanged: (List<ChatMessage>) -> Unit,
     onSpeak: (String) -> Unit,
-    onChat: (List<ChatMessage>, (ChatResult) -> Unit) -> Unit,
-    onWebSearch: (String) -> Unit
+    onChat: (List<ChatMessage>, Boolean, (ChatResult) -> Unit) -> Unit
 ) {
     val messages = remember {
         mutableStateListOf<ChatMessage>().apply {
@@ -250,7 +243,7 @@ private fun KatyaApp(
         if (!spoken.isNullOrBlank()) input = spoken
     }
 
-    fun sendMessage() {
+    fun sendMessage(forceWebSearch: Boolean = false) {
         val text = input.trim()
         if (text.isEmpty() || isLoading) return
 
@@ -261,9 +254,13 @@ private fun KatyaApp(
         onHistoryChanged(messages.toList())
         input = ""
         isLoading = true
-        status = "Conectando con Katia Brain…"
+        status = if (forceWebSearch) {
+            "Investigando en Internet con Katya…"
+        } else {
+            "Conectando con Katya Brain…"
+        }
 
-        onChat(messages.toList()) { result ->
+        onChat(messages.toList(), forceWebSearch) { result ->
             isLoading = false
             if (!result.reply.isNullOrBlank()) {
                 messages.add(ChatMessage("Katya", result.reply))
@@ -391,15 +388,17 @@ private fun KatyaApp(
                         Text(if (isLoading) " Enviando…" else " Enviar")
                     }
                     Button(
-                        onClick = { onWebSearch(input.ifBlank { "Google" }) },
+                        onClick = { sendMessage(forceWebSearch = true) },
+                        modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = Panel),
-                        enabled = !isLoading
+                        enabled = !isLoading && input.isNotBlank()
                     ) {
-                        Icon(Icons.Default.Language, contentDescription = "Buscar en Google")
+                        Icon(Icons.Default.Language, contentDescription = "Investigar en Internet")
+                        Text(" Investigar")
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-                Text("La búsqueda web de Katya se activa cuando la consulta necesita información actual.", color = Muted, fontSize = 11.sp)
+                Text("Katya puede detectar cuándo necesitás información actual; también podés pedir una investigación explícita.", color = Muted, fontSize = 11.sp)
             }
         }
     }

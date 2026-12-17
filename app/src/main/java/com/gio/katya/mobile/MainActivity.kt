@@ -153,12 +153,12 @@ private fun requestKatiaBrain(history: List<ChatMessage>): ChatResult {
     var connection: HttpURLConnection? = null
     return try {
         val messages = JSONArray()
-        history.takeLast(24).forEach { item ->
+        history.takeLast(18).forEach { item ->
             val role = if (item.sender == "Tú") "user" else "assistant"
             messages.put(
                 JSONObject()
                     .put("role", role)
-                    .put("content", item.text.take(12_000))
+                    .put("content", item.text.take(4_000))
             )
         }
 

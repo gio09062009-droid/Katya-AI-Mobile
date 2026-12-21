@@ -6,7 +6,7 @@ concurrency:
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "katya-mini-android" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
@@ -39,7 +39,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: katya-ai-mobile-debug
+          name: ${{ github.ref_name == 'katya-mini-android' && 'katya-mini-android-debug' || 'katya-ai-mobile-debug' }}
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14

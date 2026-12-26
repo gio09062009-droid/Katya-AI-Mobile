@@ -6,7 +6,7 @@ concurrency:
 
 on:
   push:
-    branches: [ "main", "katya-mini-android" ]
+    branches: [ "main", "katya-mini-android", "feat/shared-memory-foundation" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:

@@ -262,7 +262,8 @@ private fun requestKatiaBrain(
             } else {
                 ChatResult(
                     reply = reply,
-                    provider = responseJson.optString("provider").ifBlank { "IA" }
+                    provider = responseJson.optString("provider").ifBlank { "IA" },
+                    memoryCount = memories.size
                 )
             }
         }

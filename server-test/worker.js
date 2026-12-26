@@ -1,110 +1,26 @@
-const ORIGIN = "https://gio09062009-droid.github.io";
-const DB = "KATIA_MEMORY_DB";
-const json = (data, status=200, headers={}) => new Response(JSON.stringify(data), {
-  status, headers: {"Content-Type":"application/json; charset=utf-8", "Cache-Control":"no-store", ...headers}
-});
-const cors = (request) => {
-  const origin = request.headers.get("Origin");
-  if (origin && origin !== ORIGIN) return null;
-  return {
-    "Access-Control-Allow-Origin": ORIGIN,
-    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    "Access-Control-Max-Age": "86400",
-    "Vary": "Origin"
-  };
-};
-const randomHex = (bytes=32) => {
-  const a = new Uint8Array(bytes); crypto.getRandomValues(a);
-  return [...a].map(x=>x.toString(16).padStart(2,"0")).join("");
-};
-const sha256 = async (value) => {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return [...new Uint8Array(digest)].map(x=>x.toString(16).padStart(2,"0")).join("");
-};
-const readJson = async (request, max=8192) => {
-  const text = await request.text();
-  if (text.length > max) throw new Error("BODY_TOO_LARGE");
-  try { return JSON.parse(text); } catch { throw new Error("INVALID_JSON"); }
-};
-async function authenticate(request, env) {
-  const header = request.headers.get("Authorization") || "";
-  const match = header.match(/^Bearer ([a-f0-9]{64})$/i);
-  if (!match) return null;
-  const hash = await sha256(match[1].toLowerCase());
-  const row = await env[DB].prepare(
-    "SELECT s.user_id, s.session_id FROM user_sessions s WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') LIMIT 1"
-  ).bind(hash).first();
-  if (!row) return null;
-  await env[DB].prepare("UPDATE user_sessions SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE session_id = ?").bind(row.session_id).run();
-  return row;
-}
-async function audit(env, userId, action, resourceId=null) {
-  await env[DB].prepare("INSERT INTO memory_audit_events(event_id,user_id,action,resource_id) VALUES(?,?,?,?)")
-    .bind(crypto.randomUUID(), userId, action, resourceId).run();
-}
-export default {
- async fetch(request, env) {
-  const headers = cors(request);
-  if (!headers) return json({error:"ORIGIN_NOT_ALLOWED"},403);
-  if (request.method === "OPTIONS") return new Response(null,{status:204,headers});
-  if (!env[DB]) return json({error:"DATABASE_NOT_CONFIGURED"},503,headers);
-  const url = new URL(request.url);
-  const path = url.pathname.replace(/\/+$/, "") || "/";
-  try {
-   if (request.method === "GET" && path === "/health") {
-    return json({ok:true,service:"katia-memory",version:"1.0.0"},200,headers);
-   }
-   if (request.method === "POST" && path === "/v1/session") {
-    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-    const ipHash = await sha256(ip);
-    await env[DB].prepare("INSERT INTO session_creation_limits(ip_hash,window_start,attempts) VALUES(?,unixepoch(),1) ON CONFLICT(ip_hash) DO UPDATE SET attempts=CASE WHEN window_start < unixepoch()-3600 THEN 1 ELSE attempts+1 END, window_start=CASE WHEN window_start < unixepoch()-3600 THEN unixepoch() ELSE window_start END").bind(ipHash).run();
-    const limit = await env[DB].prepare("SELECT attempts FROM session_creation_limits WHERE ip_hash=?").bind(ipHash).first();
-    if (Number(limit?.attempts || 0) > 10) return json({error:"RATE_LIMITED"},429,headers);
-    const token = randomHex(32);
-    const tokenHash = await sha256(token);
-    const userId = "usr_" + randomHex(16);
-    const sessionId = "ses_" + randomHex(16);
-    await env[DB].batch([
-      env[DB].prepare("INSERT INTO user_profiles(user_id) VALUES(?)").bind(userId),
-      env[DB].prepare("INSERT INTO user_sessions(session_id,user_id,token_hash,expires_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+365 days'))").bind(sessionId,userId,tokenHash)
-    ]);
-    await audit(env,userId,"session_created",sessionId);
-    return json({ok:true,token,userId},201,headers);
-   }
-   const identity = await authenticate(request,env);
-   if (!identity) return json({error:"UNAUTHORIZED"},401,headers);
-   if (request.method === "GET" && path === "/v1/memories") {
-    const result = await env[DB].prepare("SELECT memory_id,content,category,source,created_at,updated_at FROM user_memories WHERE user_id=? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100").bind(identity.user_id).all();
-    return json({ok:true,memories:result.results||[]},200,headers);
-   }
-   if (request.method === "POST" && path === "/v1/memories") {
-    const body = await readJson(request);
-    const content = typeof body.content === "string" ? body.content.trim() : "";
-    const category = typeof body.category === "string" ? body.category.trim().slice(0,40) : "general";
-    if (!content || content.length > 4000) return json({error:"INVALID_MEMORY"},400,headers);
-    const id = "mem_" + randomHex(16);
-    await env[DB].prepare("INSERT INTO user_memories(memory_id,user_id,content,category,source) VALUES(?,?,?,?,'user_saved')").bind(id,identity.user_id,content,category||"general").run();
-    await audit(env,identity.user_id,"created",id);
-    return json({ok:true,memory:{memory_id:id,content,category:category||"general"}},201,headers);
-   }
-   if (request.method === "DELETE" && path === "/v1/memories") {
-    await env[DB].prepare("UPDATE user_memories SET deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE user_id=? AND deleted_at IS NULL").bind(identity.user_id).run();
-    await audit(env,identity.user_id,"deleted",null);
-    return json({ok:true},200,headers);
-   }
-   const memoryMatch = path.match(/^\/v1\/memories\/(mem_[a-f0-9]{32})$/);
-   if (request.method === "DELETE" && memoryMatch) {
-    await env[DB].prepare("UPDATE user_memories SET deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memory_id=? AND user_id=? AND deleted_at IS NULL").bind(memoryMatch[1],identity.user_id).run();
-    await audit(env,identity.user_id,"deleted",memoryMatch[1]);
-    return json({ok:true},200,headers);
-   }
-   return json({error:"NOT_FOUND"},404,headers);
-  } catch (error) {
-   const code = String(error && error.message || "INTERNAL_ERROR");
-   if (code === "BODY_TOO_LARGE" || code === "INVALID_JSON") return json({error:code},400,headers);
-   console.error("katia-memory request failed:",code);
-   return json({error:"INTERNAL_ERROR"},500,headers);
-  }
- }
-};
+const DB="KATIA_MEMORY_DB", ORIGIN="https://gio09062009-droid.github.io";
+const J=(x,s=200,h={})=>new Response(JSON.stringify(x),{status:s,headers:{"Content-Type":"application/json","Cache-Control":"no-store",...h}});
+const C=r=>{let o=r.headers.get("Origin");return o&&o!==ORIGIN?null:{"Access-Control-Allow-Origin":ORIGIN,"Access-Control-Allow-Methods":"GET,POST,DELETE,OPTIONS","Access-Control-Allow-Headers":"Content-Type,Authorization","Vary":"Origin"}};
+const R=(n=32)=>{let a=new Uint8Array(n);crypto.getRandomValues(a);return [...a].map(x=>x.toString(16).padStart(2,"0")).join("")};
+const H=async x=>[...new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(x)))].map(x=>x.toString(16).padStart(2,"0")).join("");
+const T="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+async function rate(d,k,max,sec){k=await H(k);await d.prepare("INSERT INTO pairing_rate_limits(scope_hash,window_start,attempts) VALUES(?,unixepoch(),1) ON CONFLICT(scope_hash) DO UPDATE SET attempts=CASE WHEN window_start<unixepoch()-? THEN 1 ELSE attempts+1 END,window_start=CASE WHEN window_start<unixepoch()-? THEN unixepoch() ELSE window_start END").bind(k,sec,sec).run();let x=await d.prepare("SELECT attempts FROM pairing_rate_limits WHERE scope_hash=?").bind(k).first();return x.attempts<=max}
+async function auth(r,e){let m=(r.headers.get("Authorization")||"").match(/^Bearer ([a-f0-9]{64})$/i);if(!m)return null;let x=await e[DB].prepare("SELECT s.user_id,s.session_id,d.device_id FROM user_sessions s LEFT JOIN device_sessions ds ON ds.session_id=s.session_id LEFT JOIN user_devices d ON d.device_id=ds.device_id WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>"+T+" AND (d.device_id IS NULL OR d.revoked_at IS NULL)").bind(await H(m[1].toLowerCase())).first();if(!x)return null;await e[DB].prepare("UPDATE user_sessions SET last_seen_at="+T+" WHERE session_id=?").bind(x.session_id).run();return x}
+async function audit(e,u,a,id=null){await e[DB].prepare("INSERT INTO memory_audit_events(event_id,user_id,action,resource_id) VALUES(?,?,?,?)").bind(crypto.randomUUID(),u,a,id).run()}
+async function read(r){let s=await r.text();if(s.length>8192)throw Error("BODY_TOO_LARGE");try{return JSON.parse(s)}catch{throw Error("INVALID_JSON")}}
+export default {async fetch(r,e){let h=C(r);if(!h)return J({error:"ORIGIN_NOT_ALLOWED"},403);if(r.method==="OPTIONS")return new Response(null,{status:204,headers:h});let d=e[DB];if(!d)return J({error:"DATABASE_NOT_CONFIGURED"},503,h);let p=new URL(r.url).pathname.replace(/\/+$/,"")||"/";
+try{
+if(r.method==="GET"&&p==="/health")return J({ok:true,service:"katia-memory-test",version:"0.1.0"},200,h);
+if(r.method==="POST"&&p==="/v1/session"){if(!await rate(d,"session:"+ (r.headers.get("CF-Connecting-IP")||"unknown"),10,3600))return J({error:"RATE_LIMITED"},429,h);let t=R(),u="usr_"+R(16),s="ses_"+R(16);await d.batch([d.prepare("INSERT INTO user_profiles(user_id) VALUES(?)").bind(u),d.prepare("INSERT INTO user_sessions(session_id,user_id,token_hash,expires_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+365 days'))").bind(s,u,await H(t))]);await audit(e,u,"session_created",s);return J({ok:true,token:t,userId:u},201,h)}
+if(r.method==="POST"&&p==="/v1/pairings/claim"){if(!await rate(d,"claim:"+(r.headers.get("CF-Connecting-IP")||"unknown"),8,3600))return J({error:"RATE_LIMITED"},429,h);let b=await read(r),c=String(b.code||"").trim().toLowerCase(),n=String(b.deviceName||"Android device").trim().slice(0,80);if(!/^[a-f0-9]{32}$/.test(c)||!n)return J({error:"INVALID_PAIRING_CODE"},400,h);let dev="dev_"+R(16),ses="ses_"+R(16),tok=R(),ch=await H(c);let z=await d.batch([d.prepare("INSERT INTO user_devices(device_id,user_id,device_name,platform) SELECT ?,user_id,?,'android' FROM pairing_codes WHERE code_hash=? AND claimed_at IS NULL AND expires_at>"+T).bind(dev,n,ch),d.prepare("INSERT INTO user_sessions(session_id,user_id,token_hash,expires_at) SELECT ?,user_id,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+365 days') FROM user_devices WHERE device_id=?").bind(ses,await H(tok),dev),d.prepare("INSERT INTO device_sessions(session_id,device_id) SELECT ?,? WHERE EXISTS(SELECT 1 FROM user_sessions WHERE session_id=?)").bind(ses,dev,ses),d.prepare("UPDATE pairing_codes SET claimed_at="+T+",claimed_device_id=? WHERE code_hash=? AND claimed_at IS NULL AND expires_at>"+T+" AND EXISTS(SELECT 1 FROM user_devices WHERE device_id=?)").bind(dev,ch,dev)]);if(Number(z[0]?.meta?.changes||0)!==1)return J({error:"PAIRING_CODE_INVALID_EXPIRED_OR_USED"},400,h);let own=await d.prepare("SELECT user_id FROM user_devices WHERE device_id=?").bind(dev).first();await audit(e,own.user_id,"session_created",ses);return J({ok:true,token:tok,userId:own.user_id,deviceId:dev},201,h)}
+let me=await auth(r,e);if(!me)return J({error:"UNAUTHORIZED"},401,h);
+if(r.method==="POST"&&p==="/v1/pairings"){if(!await rate(d,"new:"+me.user_id,5,3600))return J({error:"RATE_LIMITED"},429,h);let code=R(16),id="pair_"+R(16),expires=new Date(Date.now()+300000).toISOString();await d.prepare("INSERT INTO pairing_codes(pairing_id,user_id,created_by_session_id,code_hash,expires_at) VALUES(?,?,?,?,?)").bind(id,me.user_id,me.session_id,await H(code),expires).run();return J({ok:true,code,expiresAt:expires,expiresInSeconds:300},201,h)}
+if(r.method==="GET"&&p==="/v1/devices"){let q=await d.prepare("SELECT device_id,device_name,platform,created_at,last_seen_at,revoked_at FROM user_devices WHERE user_id=? ORDER BY created_at DESC").bind(me.user_id).all();return J({ok:true,devices:q.results||[]},200,h)}
+let dm=p.match(/^\/v1\/devices\/(dev_[a-f0-9]{32})$/);if(r.method==="DELETE"&&dm){let id=dm[1],q=await d.prepare("SELECT device_id FROM user_devices WHERE device_id=? AND user_id=? AND revoked_at IS NULL").bind(id,me.user_id).first();if(!q)return J({error:"DEVICE_NOT_FOUND"},404,h);await d.batch([d.prepare("UPDATE user_devices SET revoked_at="+T+" WHERE device_id=? AND user_id=?").bind(id,me.user_id),d.prepare("UPDATE user_sessions SET revoked_at="+T+" WHERE session_id IN(SELECT session_id FROM device_sessions WHERE device_id=?)").bind(id)]);await audit(e,me.user_id,"session_revoked",id);return J({ok:true},200,h)}
+if(r.method==="GET"&&p==="/v1/memories"){let q=await d.prepare("SELECT memory_id,content,category,source,created_at,updated_at FROM user_memories WHERE user_id=? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100").bind(me.user_id).all();return J({ok:true,memories:q.results||[]},200,h)}
+if(r.method==="POST"&&p==="/v1/memories"){let b=await read(r),c=String(b.content||"").trim(),cat=String(b.category||"general").slice(0,40);if(!c||c.length>4000)return J({error:"INVALID_MEMORY"},400,h);let id="mem_"+R(16);await d.prepare("INSERT INTO user_memories(memory_id,user_id,content,category,source) VALUES(?,?,?,?,'user_saved')").bind(id,me.user_id,c,cat).run();await audit(e,me.user_id,"created",id);return J({ok:true,memory:{memory_id:id,content:c,category:cat}},201,h)}
+if(r.method==="DELETE"&&p==="/v1/memories"){await d.prepare("UPDATE user_memories SET deleted_at="+T+",updated_at="+T+" WHERE user_id=? AND deleted_at IS NULL").bind(me.user_id).run();await audit(e,me.user_id,"deleted");return J({ok:true},200,h)}
+let mm=p.match(/^\/v1\/memories\/(mem_[a-f0-9]{32})$/);if(r.method==="DELETE"&&mm){await d.prepare("UPDATE user_memories SET deleted_at="+T+",updated_at="+T+" WHERE memory_id=? AND user_id=? AND deleted_at IS NULL").bind(mm[1],me.user_id).run();await audit(e,me.user_id,"deleted",mm[1]);return J({ok:true},200,h)}
+return J({error:"NOT_FOUND"},404,h)
+}catch(x){let m=String(x?.message||"INTERNAL_ERROR");if(m==="BODY_TOO_LARGE"||m==="INVALID_JSON")return J({error:m},400,h);console.error("katia-memory-test",m);return J({error:"INTERNAL_ERROR"},500,h)}
+}};

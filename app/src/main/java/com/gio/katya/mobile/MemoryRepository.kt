@@ -70,12 +70,14 @@ class MemoryRepository(context: Context) {
         method: String,
         body: JSONObject? = null
     ): JSONObject {
-        var token = readToken() ?: createSession()
-        var response = request(path, method, body, token)
-        if (response.first == HttpURLConnection.HTTP_UNAUTHORIZED) {
+        val existingToken = readToken()
+        val token = existingToken ?: createSession()
+        val response = request(path, method, body, token)
+        if (response.first == HttpURLConnection.HTTP_UNAUTHORIZED && existingToken != null) {
             clearToken()
-            token = createSession()
-            response = request(path, method, body, token)
+            throw IllegalStateException(
+                "La sesión de Katya ya no es válida. Volvé a vincular este teléfono desde la web."
+            )
         }
         if (response.first !in 200..299) {
             val message = response.second.optString("error")
@@ -83,6 +85,74 @@ class MemoryRepository(context: Context) {
             throw IllegalStateException(message)
         }
         return response.second
+    }
+
+    /**
+     * Claims a one-time code created by the Web session.
+     * The old encrypted token is kept separately so legacy memories can be
+     * counted and imported only after the user explicitly confirms.
+     */
+    fun claimPairingCode(code: String, deviceName: String = "Katya Android"): Int {
+        val cleanCode = code.trim().lowercase()
+        require(Regex("^[a-f0-9]{32}$").matches(cleanCode)) {
+            "El código debe tener 32 caracteres hexadecimales."
+        }
+        val oldEncrypted = preferences.getString(TOKEN_KEY, null)
+        val oldToken = readToken()
+        val response = request(
+            "/v1/pairings/claim",
+            "POST",
+            JSONObject().put("code", cleanCode).put("deviceName", deviceName),
+            null
+        )
+        if (response.first !in 200..299) {
+            throw IllegalStateException(
+                response.second.optString("error").ifBlank { "No se pudo vincular este teléfono." }
+            )
+        }
+        val newToken = response.second.optString("token")
+        if (!Regex("^[a-fA-F0-9]{64}$").matches(newToken)) {
+            throw IllegalStateException("El servidor devolvió una sesión de dispositivo inválida.")
+        }
+        if (!oldEncrypted.isNullOrBlank()) {
+            preferences.edit().putString(LEGACY_TOKEN_KEY, oldEncrypted).apply()
+        }
+        writeToken(newToken)
+
+        if (oldToken == null) return 0
+        val legacyResponse = request("/v1/memories", "GET", null, oldToken)
+        if (legacyResponse.first !in 200..299) {
+            throw IllegalStateException(
+                "El teléfono quedó vinculado, pero no pude contar los recuerdos antiguos."
+            )
+        }
+        return legacyResponse.second.optJSONArray("memories")?.length() ?: 0
+    }
+
+    /** Imports old Android memories only when the user presses the import button. */
+    fun migrateLegacyMemories(): List<MemoryRecord> {
+        val legacyToken = readToken(LEGACY_TOKEN_KEY)
+            ?: return loadMemories()
+        val oldResponse = request("/v1/memories", "GET", null, legacyToken)
+        if (oldResponse.first !in 200..299) {
+            throw IllegalStateException("No pude leer los recuerdos antiguos para importarlos.")
+        }
+        val oldArray = oldResponse.second.optJSONArray("memories") ?: JSONArray()
+        val current = loadMemories()
+        val known = current.map { it.content.trim().lowercase().replace(Regex("\\s+"), " ") }.toMutableSet()
+        for (index in 0 until oldArray.length()) {
+            val item = oldArray.optJSONObject(index) ?: continue
+            val content = item.optString("content").trim()
+            val normalized = content.lowercase().replace(Regex("\\s+"), " ")
+            if (content.isBlank() || !known.add(normalized)) continue
+            authorizedRequest(
+                "/v1/memories",
+                "POST",
+                JSONObject().put("content", content).put("category", "legacy_import")
+            )
+        }
+        preferences.edit().remove(LEGACY_TOKEN_KEY).apply()
+        return loadMemories()
     }
 
     private fun createSession(): String {
@@ -144,8 +214,8 @@ class MemoryRepository(context: Context) {
         }
     }
 
-    private fun readToken(): String? {
-        val encrypted = preferences.getString(TOKEN_KEY, null) ?: return null
+    private fun readToken(key: String = TOKEN_KEY): String? {
+        val encrypted = preferences.getString(key, null) ?: return null
         return try {
             val packed = Base64.decode(encrypted, Base64.NO_WRAP)
             if (packed.size <= GCM_IV_BYTES) return null
@@ -197,6 +267,7 @@ class MemoryRepository(context: Context) {
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val KEY_ALIAS = "katya_memory_session_v1"
         const val TOKEN_KEY = "memory_session_ciphertext"
+        const val LEGACY_TOKEN_KEY = "memory_session_legacy_ciphertext"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val GCM_IV_BYTES = 12
     }

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -31,6 +32,8 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
@@ -121,8 +124,65 @@ class MainActivity : ComponentActivity() {
                 },
                 onChat = { history, callback ->
                     thread(name = "katya-brain-request") {
-                        val result = requestKatiaBrain(history)
+                        val memoryResult = try {
+                            MemoryRepository(this@MainActivity).loadMemories() to null
+                        } catch (error: Exception) {
+                            emptyList<MemoryRecord>() to (error.message ?: "Memoria no disponible")
+                        }
+                        val result = requestKatiaBrain(history, memoryResult.first).copy(
+                            memoryWarning = memoryResult.second
+                        )
                         runOnUiThread { callback(result) }
+                    }
+                },
+                onLoadMemories = { callback ->
+                    thread(name = "katya-memory-load") {
+                        val result = try {
+                            MemoryRepository(this@MainActivity).loadMemories() to null
+                        } catch (error: Exception) {
+                            null to (error.message ?: "No se pudo cargar la memoria.")
+                        }
+                        runOnUiThread { callback(result.first, result.second) }
+                    }
+                },
+                onSaveMemory = { content, callback ->
+                    thread(name = "katya-memory-save") {
+                        val result = try {
+                            MemoryRepository(this@MainActivity).saveMemory(content) to null
+                        } catch (error: Exception) {
+                            null to (error.message ?: "No se pudo guardar el recuerdo.")
+                        }
+                        runOnUiThread { callback(result.first, result.second) }
+                    }
+                },
+                onDeleteMemory = { id, callback ->
+                    thread(name = "katya-memory-delete") {
+                        val result = try {
+                            MemoryRepository(this@MainActivity).deleteMemory(id) to null
+                        } catch (error: Exception) {
+                            null to (error.message ?: "No se pudo eliminar el recuerdo.")
+                        }
+                        runOnUiThread { callback(result.first, result.second) }
+                    }
+                },
+                onClaimPairing = { code, callback ->
+                    thread(name = "katya-pairing-claim") {
+                        val result = try {
+                            MemoryRepository(this@MainActivity).claimPairingCode(code) to null
+                        } catch (error: Exception) {
+                            null to (error.message ?: "No se pudo vincular el teléfono.")
+                        }
+                        runOnUiThread { callback(result.first, result.second) }
+                    }
+                },
+                onMigrateLegacyMemories = { callback ->
+                    thread(name = "katya-memory-import") {
+                        val result = try {
+                            MemoryRepository(this@MainActivity).migrateLegacyMemories() to null
+                        } catch (error: Exception) {
+                            null to (error.message ?: "No se pudieron importar los recuerdos.")
+                        }
+                        runOnUiThread { callback(result.first, result.second) }
                     }
                 },
                 onWebSearch = { query ->
@@ -149,10 +209,31 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun requestKatiaBrain(history: List<ChatMessage>): ChatResult {
+private fun requestKatiaBrain(
+    history: List<ChatMessage>,
+    memories: List<MemoryRecord>
+): ChatResult {
     var connection: HttpURLConnection? = null
     return try {
         val messages = JSONArray()
+        if (memories.isNotEmpty()) {
+            val memoryContext = buildString {
+                append("RECUERDOS GUARDADOS EXPLÍCITAMENTE POR EL USUARIO. ")
+                append("Usalos como contexto cuando sean relevantes; no inventes datos ni asumas que siguen vigentes. ")
+                append("Si hay contradicciones con el mensaje actual, priorizá lo que el usuario diga ahora.\n")
+                memories.take(12).forEachIndexed { index, memory ->
+                    append(index + 1)
+                    append(". ")
+                    append(memory.content.take(450))
+                    append("\n")
+                }
+            }
+            messages.put(
+                JSONObject()
+                    .put("role", "system")
+                    .put("content", memoryContext.take(6_000))
+            )
+        }
         history.takeLast(18).forEach { item ->
             val role = if (item.sender == "Tú") "user" else "assistant"
             messages.put(
@@ -201,7 +282,8 @@ private fun requestKatiaBrain(history: List<ChatMessage>): ChatResult {
             } else {
                 ChatResult(
                     reply = reply,
-                    provider = responseJson.optString("provider").ifBlank { "IA" }
+                    provider = responseJson.optString("provider").ifBlank { "IA" },
+                    memoryCount = memories.size
                 )
             }
         }
@@ -222,6 +304,11 @@ private fun KatyaApp(
     onHistoryChanged: (List<ChatMessage>) -> Unit,
     onSpeak: (String) -> Unit,
     onChat: (List<ChatMessage>, (ChatResult) -> Unit) -> Unit,
+    onLoadMemories: (((List<MemoryRecord>?, String?) -> Unit) -> Unit),
+    onSaveMemory: (String, (List<MemoryRecord>?, String?) -> Unit) -> Unit,
+    onDeleteMemory: (String, (List<MemoryRecord>?, String?) -> Unit) -> Unit,
+    onClaimPairing: (String, (Int?, String?) -> Unit) -> Unit,
+    onMigrateLegacyMemories: ((List<MemoryRecord>?, String?) -> Unit) -> Unit,
     onWebSearch: (String) -> Unit
 ) {
     val messages = remember {
@@ -240,6 +327,90 @@ private fun KatyaApp(
     var input by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("Asistente móvil · conectando al servicio") }
     var isLoading by remember { mutableStateOf(false) }
+    var memoryDialogOpen by remember { mutableStateOf(false) }
+    val memoryRecords = remember { mutableStateListOf<MemoryRecord>() }
+    var memoryDraft by remember { mutableStateOf("") }
+    var memoryLoading by remember { mutableStateOf(false) }
+    var memoryError by remember { mutableStateOf("") }
+    var pairingCode by remember { mutableStateOf("") }
+    var legacyMemoryCount by remember { mutableStateOf<Int?>(null) }
+
+    fun loadMemoryRecords() {
+        memoryLoading = true
+        memoryError = ""
+        onLoadMemories { records, error ->
+            memoryLoading = false
+            if (records != null) {
+                memoryRecords.clear()
+                memoryRecords.addAll(records)
+            }
+            memoryError = error.orEmpty()
+        }
+    }
+
+    fun saveMemoryRecord() {
+        val content = memoryDraft.trim()
+        if (content.isBlank() || memoryLoading) return
+        memoryLoading = true
+        memoryError = ""
+        onSaveMemory(content) { records, error ->
+            memoryLoading = false
+            if (records != null) {
+                memoryRecords.clear()
+                memoryRecords.addAll(records)
+                memoryDraft = ""
+            }
+            memoryError = error.orEmpty()
+        }
+    }
+
+    fun deleteMemoryRecord(id: String) {
+        if (memoryLoading) return
+        memoryLoading = true
+        memoryError = ""
+        onDeleteMemory(id) { records, error ->
+            memoryLoading = false
+            if (records != null) {
+                memoryRecords.clear()
+                memoryRecords.addAll(records)
+            }
+            memoryError = error.orEmpty()
+        }
+    }
+
+    fun claimDevice() {
+        if (memoryLoading || pairingCode.isBlank()) return
+        memoryLoading = true
+        memoryError = ""
+        onClaimPairing(pairingCode) { count, error ->
+            memoryLoading = false
+            if (count != null) {
+                pairingCode = ""
+                legacyMemoryCount = count
+                loadMemoryRecords()
+                memoryError = "Teléfono vinculado correctamente."
+            } else {
+                memoryError = error.orEmpty()
+            }
+        }
+    }
+
+    fun importLegacyMemories() {
+        if (memoryLoading) return
+        memoryLoading = true
+        memoryError = ""
+        onMigrateLegacyMemories { records, error ->
+            memoryLoading = false
+            if (records != null) {
+                memoryRecords.clear()
+                memoryRecords.addAll(records)
+                legacyMemoryCount = null
+                memoryError = "Recuerdos antiguos importados. Los duplicados se omitieron."
+            } else {
+                memoryError = error.orEmpty()
+            }
+        }
+    }
 
     val speechLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -268,7 +439,11 @@ private fun KatyaApp(
             if (!result.reply.isNullOrBlank()) {
                 messages.add(ChatMessage("Katya", result.reply))
                 onHistoryChanged(messages.toList())
-                status = "Conectada · ${result.provider ?: "IA"}"
+                status = if (result.memoryWarning != null) {
+                    "Conectada · memoria sin sincronizar"
+                } else {
+                    "Conectada · ${result.provider ?: "IA"} · ${result.memoryCount} recuerdos"
+                }
                 onSpeak(result.reply)
             } else {
                 val errorText = result.error ?: "Ocurrió un error desconocido."
@@ -299,9 +474,15 @@ private fun KatyaApp(
                     ) {
                         Text("K", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 22.sp)
                     }
-                    Column(modifier = Modifier.padding(start = 12.dp)) {
+                    Column(modifier = Modifier.padding(start = 12.dp).weight(1f)) {
                         Text("KATYA AI", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                         Text(status, color = Muted, fontSize = 11.sp)
+                    }
+                    TextButton(onClick = {
+                        memoryDialogOpen = true
+                        loadMemoryRecords()
+                    }) {
+                        Text("Memoria", color = Color(0xFFD8D1FF))
                     }
                 }
 
@@ -402,6 +583,107 @@ private fun KatyaApp(
                 Text("La búsqueda web de Katya se activa cuando la consulta necesita información actual.", color = Muted, fontSize = 11.sp)
             }
         }
+        if (memoryDialogOpen) {
+            AlertDialog(
+                onDismissRequest = { memoryDialogOpen = false },
+                title = { Text("Memoria de Katya") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "Vinculá este teléfono con la memoria de Katya en la web usando un código temporal.",
+                            color = Muted,
+                            fontSize = 13.sp
+                        )
+                        OutlinedTextField(
+                            value = pairingCode,
+                            onValueChange = { pairingCode = it.filter { ch -> ch.isLetterOrDigit() }.take(32) },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Código de 32 caracteres de la web") },
+                            singleLine = true
+                        )
+                        Button(
+                            onClick = { claimDevice() },
+                            enabled = pairingCode.length == 32 && !memoryLoading,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Violet)
+                        ) {
+                            Text("Vincular con la web")
+                        }
+                        if (legacyMemoryCount != null && legacyMemoryCount!! > 0) {
+                            Text(
+                                "Encontré ${legacyMemoryCount} recuerdos en el perfil antiguo de este teléfono. Siguen separados hasta que confirmes.",
+                                color = Color(0xFFFFD58A),
+                                fontSize = 12.sp
+                            )
+                            Button(
+                                onClick = { importLegacyMemories() },
+                                enabled = !memoryLoading,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = Panel)
+                            ) {
+                                Text("Importar ${legacyMemoryCount} recuerdos antiguos")
+                            }
+                        } else if (legacyMemoryCount == 0) {
+                            Text("No había recuerdos antiguos para importar.", color = Muted, fontSize = 12.sp)
+                        }
+                        OutlinedTextField(
+                            value = memoryDraft,
+                            onValueChange = { memoryDraft = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Ej.: Estoy aprendiendo soporte técnico…") },
+                            minLines = 2,
+                            maxLines = 4
+                        )
+                        if (memoryLoading) {
+                            Text("Sincronizando…", color = Muted, fontSize = 12.sp)
+                        }
+                        if (memoryError.isNotBlank()) {
+                            Text(memoryError, color = Color(0xFFFF9A9A), fontSize = 12.sp)
+                        }
+                        if (memoryRecords.isEmpty() && !memoryLoading) {
+                            Text("Todavía no hay recuerdos guardados.", color = Muted, fontSize = 12.sp)
+                        }
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 220.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(memoryRecords, key = { it.id }) { memory ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        memory.content,
+                                        modifier = Modifier.weight(1f),
+                                        color = Color(0xFFF2F3F8),
+                                        fontSize = 12.sp
+                                    )
+                                    TextButton(
+                                        enabled = !memoryLoading,
+                                        onClick = { deleteMemoryRecord(memory.id) }
+                                    ) {
+                                        Text("Borrar", color = Color(0xFFFFA0A0))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = memoryDraft.isNotBlank() && !memoryLoading,
+                        onClick = { saveMemoryRecord() }
+                    ) {
+                        Text("Guardar")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { memoryDialogOpen = false }) {
+                        Text("Cerrar")
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -438,5 +720,7 @@ private data class ChatMessage(val sender: String, val text: String)
 private data class ChatResult(
     val reply: String? = null,
     val provider: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val memoryCount: Int = 0,
+    val memoryWarning: String? = null
 )

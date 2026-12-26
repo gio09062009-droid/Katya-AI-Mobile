@@ -24,3 +24,28 @@ Pairing codes are 128-bit random hex values, stored as SHA-256 hashes, expire af
 ## Verification status
 
 Cloudflare confirmed the Worker upload, workers.dev subdomain enablement, and D1 binding. The D1 database has nine tables. The public endpoint has not yet passed an HTTP smoke test from this environment; the Cloudflare API execution sandbox blocks outbound requests to workers.dev. Do not connect either Katya client to this test Worker until endpoint tests and client-side pairing changes are complete.
+
+
+## End-to-end HTTP smoke test
+
+A no-dependency Node.js script is available at `server-test/smoke-test.mjs`.
+
+Requirements: Node.js 18 or newer (built-in `fetch`).
+
+From the repository root, run:
+
+```sh
+node server-test/smoke-test.mjs
+```
+
+The script tests the real HTTP routes against the isolated test Worker:
+- creates a temporary web session and a test memory;
+- creates a pairing code and claims it as an Android device;
+- verifies both sessions read and write the same profile's memories;
+- verifies a pairing code cannot be reused;
+- revokes the Android device and verifies its token receives HTTP 401;
+- verifies revocation does not delete the user's memories.
+
+It soft-deletes the test memories and revokes the test device in a cleanup step. It leaves a disposable test profile and audit events in the test database. It never calls the production Worker or production D1.
+
+Do not point the live Web or Android clients at this test Worker. Run the smoke test first and inspect every result before client integration.

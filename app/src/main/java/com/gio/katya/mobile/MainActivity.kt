@@ -165,6 +165,26 @@ class MainActivity : ComponentActivity() {
                         runOnUiThread { callback(result.first, result.second) }
                     }
                 },
+                onClaimPairing = { code, callback ->
+                    thread(name = "katya-pairing-claim") {
+                        val result = try {
+                            MemoryRepository(this@MainActivity).claimPairingCode(code) to null
+                        } catch (error: Exception) {
+                            null to (error.message ?: "No se pudo vincular el teléfono.")
+                        }
+                        runOnUiThread { callback(result.first, result.second) }
+                    }
+                },
+                onMigrateLegacyMemories = { callback ->
+                    thread(name = "katya-memory-import") {
+                        val result = try {
+                            MemoryRepository(this@MainActivity).migrateLegacyMemories() to null
+                        } catch (error: Exception) {
+                            null to (error.message ?: "No se pudieron importar los recuerdos.")
+                        }
+                        runOnUiThread { callback(result.first, result.second) }
+                    }
+                },
                 onWebSearch = { query ->
                     val encoded = Uri.encode(query)
                     val intent = Intent(
@@ -287,6 +307,8 @@ private fun KatyaApp(
     onLoadMemories: (((List<MemoryRecord>?, String?) -> Unit) -> Unit),
     onSaveMemory: (String, (List<MemoryRecord>?, String?) -> Unit) -> Unit,
     onDeleteMemory: (String, (List<MemoryRecord>?, String?) -> Unit) -> Unit,
+    onClaimPairing: (String, (Int?, String?) -> Unit) -> Unit,
+    onMigrateLegacyMemories: ((List<MemoryRecord>?, String?) -> Unit) -> Unit,
     onWebSearch: (String) -> Unit
 ) {
     val messages = remember {
@@ -310,6 +332,8 @@ private fun KatyaApp(
     var memoryDraft by remember { mutableStateOf("") }
     var memoryLoading by remember { mutableStateOf(false) }
     var memoryError by remember { mutableStateOf("") }
+    var pairingCode by remember { mutableStateOf("") }
+    var legacyMemoryCount by remember { mutableStateOf<Int?>(null) }
 
     fun loadMemoryRecords() {
         memoryLoading = true
@@ -351,6 +375,40 @@ private fun KatyaApp(
                 memoryRecords.addAll(records)
             }
             memoryError = error.orEmpty()
+        }
+    }
+
+    fun claimDevice() {
+        if (memoryLoading || pairingCode.isBlank()) return
+        memoryLoading = true
+        memoryError = ""
+        onClaimPairing(pairingCode) { count, error ->
+            memoryLoading = false
+            if (count != null) {
+                pairingCode = ""
+                legacyMemoryCount = count
+                loadMemoryRecords()
+                memoryError = "Teléfono vinculado correctamente."
+            } else {
+                memoryError = error.orEmpty()
+            }
+        }
+    }
+
+    fun importLegacyMemories() {
+        if (memoryLoading) return
+        memoryLoading = true
+        memoryError = ""
+        onMigrateLegacyMemories { records, error ->
+            memoryLoading = false
+            if (records != null) {
+                memoryRecords.clear()
+                memoryRecords.addAll(records)
+                legacyMemoryCount = null
+                memoryError = "Recuerdos antiguos importados. Los duplicados se omitieron."
+            } else {
+                memoryError = error.orEmpty()
+            }
         }
     }
 
@@ -532,10 +590,42 @@ private fun KatyaApp(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            "Guardá recuerdos que Katya podrá consultar en futuras conversaciones de esta instalación.",
+                            "Vinculá este teléfono con la memoria de Katya en la web usando un código temporal.",
                             color = Muted,
                             fontSize = 13.sp
                         )
+                        OutlinedTextField(
+                            value = pairingCode,
+                            onValueChange = { pairingCode = it.filter { ch -> ch.isLetterOrDigit() }.take(32) },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Código de 32 caracteres de la web") },
+                            singleLine = true
+                        )
+                        Button(
+                            onClick = { claimDevice() },
+                            enabled = pairingCode.length == 32 && !memoryLoading,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Violet)
+                        ) {
+                            Text("Vincular con la web")
+                        }
+                        if (legacyMemoryCount != null && legacyMemoryCount!! > 0) {
+                            Text(
+                                "Encontré ${legacyMemoryCount} recuerdos en el perfil antiguo de este teléfono. Siguen separados hasta que confirmes.",
+                                color = Color(0xFFFFD58A),
+                                fontSize = 12.sp
+                            )
+                            Button(
+                                onClick = { importLegacyMemories() },
+                                enabled = !memoryLoading,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = Panel)
+                            ) {
+                                Text("Importar ${legacyMemoryCount} recuerdos antiguos")
+                            }
+                        } else if (legacyMemoryCount == 0) {
+                            Text("No había recuerdos antiguos para importar.", color = Muted, fontSize = 12.sp)
+                        }
                         OutlinedTextField(
                             value = memoryDraft,
                             onValueChange = { memoryDraft = it },

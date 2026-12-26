@@ -225,14 +225,17 @@ class MemoryRepository(context: Context) {
         val encrypted = preferences.getString(key, null) ?: return null
         return try {
             val packed = Base64.decode(encrypted, Base64.NO_WRAP)
-            if (packed.size <= GCM_IV_BYTES) return null
+            if (packed.size <= GCM_IV_BYTES) throw IllegalStateException("La sesión cifrada está incompleta.")
             val iv = packed.copyOfRange(0, GCM_IV_BYTES)
             val ciphertext = packed.copyOfRange(GCM_IV_BYTES, packed.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
             String(cipher.doFinal(ciphertext), Charsets.UTF_8)
         } catch (_: Exception) {
-            clearToken()
+            clearToken(key)
+            if (key == TOKEN_KEY) {
+                preferences.edit().putBoolean(REPAIR_REQUIRED_KEY, true).apply()
+            }
             null
         }
     }
@@ -246,8 +249,8 @@ class MemoryRepository(context: Context) {
             .apply()
     }
 
-    private fun clearToken() {
-        preferences.edit().remove(TOKEN_KEY).apply()
+    private fun clearToken(key: String = TOKEN_KEY) {
+        preferences.edit().remove(key).apply()
     }
 
     private fun getOrCreateKey(): SecretKey {

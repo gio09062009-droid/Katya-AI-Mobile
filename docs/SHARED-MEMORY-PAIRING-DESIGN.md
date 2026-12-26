@@ -1,7 +1,7 @@
 # Diseño: vinculación segura de memoria Web + Android
 
 ## Estado
-Diseño técnico basado en la implementación real inspeccionada el 26-12-2026. No implementado. La lectura del Worker y de D1 fue de solo lectura: no se modificaron Workers, bases de datos, secretos ni despliegues.
+Actualizado el 26-12-2026. El flujo ya está implementado en una rama de trabajo y en un Worker/D1 de pruebas aislados. El usuario ejecutó `server-test/smoke-test.mjs` desde Termux y confirmó que todas las pruebas pasaron. El Worker y la D1 de producción siguen intactos; no se modificó `main` ni se desplegó el cliente a producción.
 
 ## Hallazgos confirmados
 
@@ -10,14 +10,15 @@ Diseño técnico basado en la implementación real inspeccionada el 26-12-2026. 
 - Usa `https://katia-memory.gio09062009.workers.dev`.
 - Guarda el token de memoria en `localStorage`, clave `katia_memory_token_v1`.
 - Si no hay token, crea uno con `POST /v1/session`.
-- Si la API responde `UNAUTHORIZED`, elimina el token y crea automáticamente otra sesión. Esto crea otro perfil y puede separar al usuario de su memoria anterior.
-- Importa recuerdos locales antiguos una sola vez con la marca `katia_memory_migration_v1`.
+- La rama `feat/shared-memory-pairing` agrega generación de códigos, listado/revocación de dispositivos y protección para no recrear silenciosamente un perfil después de un 401.
+- Los recuerdos locales del navegador quedan pendientes y solo se copian después de confirmación explícita.
 
 ### Katya Android
 - `MemoryRepository` usa el mismo Worker.
 - Guarda el token cifrado con Android Keystore.
-- También crea una sesión nueva después de un 401. Después de vincular dispositivos, este comportamiento debe cambiar: una credencial revocada no debe generar silenciosamente otro perfil.
-- La app ya puede cargar, guardar y eliminar recuerdos manualmente.
+- La rama `feat/shared-memory-foundation` agrega reclamo de código, token de dispositivo cifrado con Android Keystore y protección persistente contra recrear silenciosamente un perfil tras un 401.
+- El token anterior se conserva cifrado por separado. Android cuenta los recuerdos antiguos y solo los copia cuando el usuario pulsa expresamente el botón de importación.
+- La app puede cargar, guardar y eliminar recuerdos manualmente.
 
 ### Worker y D1
 - Worker desplegado: `katia-memory`.
@@ -25,35 +26,37 @@ Diseño técnico basado en la implementación real inspeccionada el 26-12-2026. 
 - Binding D1: `KATIA_MEMORY_DB`, conectado a `katia-db`.
 - El código actual de `POST /v1/session` crea un `user_id` nuevo y una sesión con vencimiento de 365 días.
 - La autenticación consulta `user_sessions` por hash del token; no existe actualmente relación entre sesiones y dispositivos.
-- El Worker actual no tiene rutas de pairing ni de administración de dispositivos.
-- El CORS del Worker permite actualmente el origen `https://gio09062009-droid.github.io`. Si la Web cambia de dominio, habrá que actualizar la lista de orígenes permitidos.
-- El esquema existente ya tiene `user_profiles`, `user_sessions`, `user_memories` y `memory_audit_events`. No existen tablas de pairing o dispositivos.
+- El Worker de producción aún no tiene rutas de pairing.
+- Worker aislado de pruebas: `https://katia-memory-test.gio09062009.workers.dev`.
+- D1 aislada: `katia-memory-test`, con binding `KATIA_MEMORY_DB`; contiene las tablas principales y las tablas de pairing/dispositivos.
+- El Worker de pruebas implementa `POST /v1/pairings`, `POST /v1/pairings/claim`, `GET /v1/devices` y `DELETE /v1/devices/:device_id`, además de las rutas de sesión y recuerdos.
+- El CORS del Worker de pruebas permite el origen `https://gio09062009-droid.github.io`. Si la Web cambia de dominio, habrá que actualizar la lista de orígenes permitidos.
 
 ## Objetivo
 Vincular una instalación Android con el perfil que ya usa Katya Web. Cada dispositivo recibe su propia credencial revocable. Nunca se copia el token Web al teléfono ni se acepta un `user_id` enviado por el cliente.
 
-## Flujo propuesto
+## Flujo implementado en la rama de trabajo
 
 1. En Katya Web, el usuario abre **Dispositivos vinculados** y solicita un código temporal.
 2. El Worker autentica la sesión Web existente, genera un código aleatorio de alta entropía y guarda únicamente su hash.
 3. El código queda ligado en servidor al `user_id` de esa sesión, vence en 5 minutos y solo puede consumirse una vez.
-4. En Android, el usuario introduce el código. La solicitud incluye la credencial Android actual para que el servidor conozca el perfil Android que se está migrando.
-5. Android muestra cuántos recuerdos tiene el perfil actual y solicita confirmación antes de transferirlos.
-6. El Worker consume el código atómicamente, crea un dispositivo Android y una sesión nueva ligada al perfil Web. Copia los recuerdos activos del perfil Android al perfil Web, evitando duplicados por contenido normalizado. No borra el perfil antiguo.
+4. En Android, el usuario introduce el código. El reclamo crea una sesión nueva de dispositivo ligada al perfil Web; no acepta un `user_id` del cliente.
+5. Android conserva el token anterior cifrado, cuenta los recuerdos de ese perfil y muestra una acción de importación. No copia nada hasta que el usuario confirma.
+6. Si el usuario confirma, Android copia los recuerdos activos al perfil Web, omite duplicados por contenido normalizado y conserva la credencial antigua cifrada hasta terminar la importación. No borra el perfil anterior.
 7. Android guarda la nueva credencial con Android Keystore y vuelve a cargar la memoria compartida.
 8. Katya Web permite listar y revocar dispositivos. Revocar invalida las sesiones del dispositivo; no elimina recuerdos.
 
 El código puede ser generado por cualquier sesión ya vinculada, no solo por Web, para que un dispositivo Android ya emparejado pueda vincular otro en el futuro.
 
-## Contrato de API propuesto (todavía no existe)
+## Contrato de API implementado en el Worker de pruebas
 
 - `POST /v1/pairings` — sesión válida; crea un código temporal.
-- `POST /v1/pairings/claim` — sesión Android actual + código + nombre del dispositivo; consume el código y crea una nueva sesión bajo el perfil destino.
+- `POST /v1/pairings/claim` — código + nombre del dispositivo; consume el código y crea una nueva sesión bajo el perfil destino. El token Android antiguo no se envía ni se invalida; se conserva como respaldo cifrado en el dispositivo.
 - `GET /v1/devices` — lista dispositivos vinculados a la identidad autenticada.
 - `DELETE /v1/devices/:device_id` — revoca el dispositivo y todas sus sesiones.
 - `GET /v1/pairings/status` — opcional, solo si la interfaz necesita consultar el estado de un código sin consumirlo. No debe revelar la identidad destino.
 
-Las rutas y los formatos de respuesta son una propuesta. No deben llamarse desde la app hasta que el Worker esté implementado y probado.
+Las rutas anteriores están implementadas y fueron probadas de extremo a extremo en el entorno aislado. La aplicación todavía apunta al Worker de producción, por lo que el pairing no debe usarse desde clientes distribuidos hasta actualizar y probar el Worker de producción.
 
 ## Esquema adicional propuesto
 
@@ -87,8 +90,8 @@ La Web también debe mostrar claramente el estado de sesión y no tratar el nomb
 ## Migración y reversibilidad
 
 - No fusionar perfiles automáticamente ni al instalar la app.
-- Antes de reclamar el código, Android debe mostrar el número de recuerdos locales/remotos que se copiarán y pedir confirmación.
-- Copiar, no mover: mantener los registros del perfil Android antiguo como respaldo; no borrar perfiles ni recuerdos durante el pairing.
+- Después de reclamar el código, Android cuenta los recuerdos del perfil anterior y muestra el número antes de importarlos.
+- Copiar, no mover: el token anterior queda cifrado por separado y el perfil Android antiguo no se borra durante el pairing.
 - Deduplicar por contenido normalizado (trim + comparación sin distinguir mayúsculas) y conservar la categoría.
 - Registrar pairing y revocación en auditoría sin secretos.
 - Definir una operación de recuperación antes de producción; una revocación no debe destruir los recuerdos ni el perfil anterior.
@@ -108,4 +111,4 @@ La Web también debe mostrar claramente el estado de sesión y no tratar el nomb
 
 ## Bloqueo actual
 
-El pairing completo requiere cambiar el código del Worker y el cliente Web. El código desplegado de `katia-memory` no está en el repositorio Android y no se ha localizado un repositorio fuente del Worker. No modificar el Worker ni D1 hasta preparar, revisar y autorizar esos cambios por separado.
+El siguiente bloqueo es el despliegue controlado del Worker actualizado en producción. El cliente Web y Android ya tienen cambios en ramas de trabajo, pero el Worker `katia-memory` y la D1 `katia-db` no se han modificado. Antes de conectar los clientes reales, hay que revisar y autorizar expresamente la migración de producción, desplegar el Worker y repetir las pruebas contra el entorno correcto.

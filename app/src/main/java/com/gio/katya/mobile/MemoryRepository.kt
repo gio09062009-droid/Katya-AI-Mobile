@@ -71,10 +71,16 @@ class MemoryRepository(context: Context) {
         body: JSONObject? = null
     ): JSONObject {
         val existingToken = readToken()
+        if (existingToken == null && preferences.getBoolean(REPAIR_REQUIRED_KEY, false)) {
+            throw IllegalStateException(
+                "La sesión de Katya fue revocada. Vinculá nuevamente este teléfono desde la web."
+            )
+        }
         val token = existingToken ?: createSession()
         val response = request(path, method, body, token)
         if (response.first == HttpURLConnection.HTTP_UNAUTHORIZED && existingToken != null) {
             clearToken()
+            preferences.edit().putBoolean(REPAIR_REQUIRED_KEY, true).apply()
             throw IllegalStateException(
                 "La sesión de Katya ya no es válida. Volvé a vincular este teléfono desde la web."
             )
@@ -118,6 +124,7 @@ class MemoryRepository(context: Context) {
             preferences.edit().putString(LEGACY_TOKEN_KEY, oldEncrypted).apply()
         }
         writeToken(newToken)
+        preferences.edit().remove(REPAIR_REQUIRED_KEY).apply()
 
         if (oldToken == null) return 0
         val legacyResponse = request("/v1/memories", "GET", null, oldToken)
@@ -268,6 +275,7 @@ class MemoryRepository(context: Context) {
         const val KEY_ALIAS = "katya_memory_session_v1"
         const val TOKEN_KEY = "memory_session_ciphertext"
         const val LEGACY_TOKEN_KEY = "memory_session_legacy_ciphertext"
+        const val REPAIR_REQUIRED_KEY = "memory_session_repair_required"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val GCM_IV_BYTES = 12
     }

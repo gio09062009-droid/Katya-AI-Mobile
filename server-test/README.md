@@ -49,3 +49,18 @@ The script tests the real HTTP routes against the isolated test Worker:
 It soft-deletes the test memories and revokes the test device in a cleanup step. It leaves a disposable test profile and audit events in the test database. It never calls the production Worker or production D1.
 
 Do not point the live Web or Android clients at this test Worker. Run the smoke test first and inspect every result before client integration.
+
+
+### Run it from Android (Termux)
+
+If you do not have a computer, open Termux and run:
+
+```sh
+pkg update -y
+pkg install nodejs curl -y
+curl -L "https://raw.githubusercontent.com/gio09062009-droid/Katya-AI-Mobile/feat/shared-memory-foundation/server-test/smoke-test.mjs" -o smoke-test.mjs
+node smoke-test.mjs
+```
+
+The final line should say: `RESULTADO: todas las pruebas de emparejamiento pasaron.`
+If any check fails, copy the complete output and share it before connecting either app.
